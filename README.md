@@ -1,43 +1,69 @@
 # MediCare · medica-health
 
-**MediCare** is an online doctor appointment system. Patients find doctors near them, book, cancel and reschedule appointments, and keep their prescriptions and medical records in one place. Patients can also book over the phone through an AI voice receptionist that speaks English and Hindi.
+**MediCare** is an online doctor appointment system. Patients find doctors near them, book, cancel and reschedule appointments, and keep their prescriptions in one place. The back end is a set of **Spring Boot microservices** behind one API gateway.
 
-![Repositories](https://img.shields.io/badge/repositories-5-blue)
+![Repositories](https://img.shields.io/badge/repositories-8-blue)
 ![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=next.js)
 ![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.2-6DB33F?logo=springboot&logoColor=white)
-![Express](https://img.shields.io/badge/Express-5-000000?logo=express)
-![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
+![Java](https://img.shields.io/badge/Java-21-007396?logo=openjdk&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
 
 ```
-                       ┌──────────────────────┐        ┌───────────────────────┐
-                       │  client-side :3000   │        │  receptionist :7000   │
-                       │  Next.js · React     │        │  FastAPI · LangGraph  │
-                       └─────┬──────────┬─────┘        │  Twilio voice calls   │
-                             │          │              └──────────┬────────────┘
-              ┌──────────────▼───┐  ┌───▼──────────────┐          │
-              │ spring-api :8080 │  │ express-api :5000│          │
-              │ auth · JWTs      │  │ doctors · slots  │          │
-              │ Spring Boot      │  │ appointments     │          │
-              └────────┬─────────┘  └───┬──────────┬───┘          │
-                       │                │          │              │
-               ┌───────▼────────────────▼──┐  ┌────▼────────┐     │
-               │ PostgreSQL 16 + PostGIS   │  │ MongoDB 7   │     │
-               │ Redis 7 (holds, cache)    │◄─┼─────────────┼─────┘
-               └───────────────────────────┘  └─────────────┘
+                    ┌──────────────────────┐
+                    │  client-side :3000   │  Next.js · React
+                    └──────────┬───────────┘
+                               │
+                    ┌──────────▼───────────┐
+                    │  api-gateway :8080   │  Spring Cloud Gateway
+                    │  JWT check · routing │  CORS · rate limits
+                    └──────────┬───────────┘
+                               │
+     ┌─────────────────┬───────┴─────────┬─────────────────────┐
+     │                 │                 │                     │
+┌────▼─────────┐ ┌─────▼────────┐ ┌──────▼────────────┐ ┌──────▼──────────────┐
+│ auth-service │ │ user-service │ │ clinic-doctor-    │ │ appointment-service │
+│ :8081        │ │ :8082        │ │ service :8083     │ │ :8084               │
+└──────────────┘ └──────────────┘ └───────────────────┘ └──────────┬──────────┘
+                                                                   │ internal API
+                                                        ┌──────────▼───────────┐
+                                                        │ notification-service │──▶ Resend · Twilio
+                                                        │ :8085                │
+                                                        └──────────────────────┘
+
+  Shared infrastructure:  PostgreSQL 16 + PostGIS (one schema per service)  ·  Redis 7
 ```
 
 ## Repositories
 
-The organisation has **5 public repositories**:
+Each service is its own repository:
 
-| Repository | Language | What it does |
+| Repository | Port | What it does |
 |---|---|---|
-| [`client-side`](https://github.com/medica-health/client-side) | TypeScript | Next.js web app for patients, doctors and admins |
-| [`spring-api`](https://github.com/medica-health/spring-api) | Java | Accounts and authentication. Owns the `auth` schema and issues the JWTs |
-| [`express-api`](https://github.com/medica-health/express-api) | TypeScript | Domain API: doctor search ("near me" and by city), scheduling, appointments, prescriptions, medical records, reviews, admin, email and SMS notifications |
-| [`receptionist`](https://github.com/medica-health/receptionist) | Python | Phone receptionist: answers calls, verifies the caller and books or changes appointments (FastAPI, LangGraph + Claude, Twilio ConversationRelay) |
+| [`client-side`](https://github.com/medica-health/client-side) | 3000 | Next.js web app for patients, doctors and admins. Calls only the gateway |
+| `api-gateway` | 8080 | The single entry point: verifies JWTs, routes `/api/**` to the services, CORS and rate limits (Redis) |
+| `auth-service` ([`spring-api`](https://github.com/medica-health/spring-api) today) | 8081 | Accounts and authentication. Owns the `auth` schema and is the only service that issues JWTs |
+| `user-service` | 8082 | Patient and doctor profiles, receptionist and admin user management. Owns `users` |
+| `clinic-doctor-service` | 8083 | Clinics, doctors, working hours, free slots and "near me" search (PostGIS). Owns `clinics` |
+| `appointment-service` | 8084 | Booking, cancelling and rescheduling, slot holds (Redis) and prescriptions. Owns `appointments` |
+| `notification-service` | 8085 | Email (Resend) and SMS (Twilio) and reminders. Internal only. Owns `notifications` |
 | [`.github`](https://github.com/medica-health/.github) | — | This profile, the PR template and the full-stack `docker-compose.yml` |
+
+> `express-api`, `receptionist` and MongoDB are no longer part of MediCare. Those repositories are kept only for reference and will be archived.
+
+### How the services fit together
+
+- Every back-end service is **Spring Boot 4.2 on Java 21** and owns **one Postgres schema**, migrated by its own Flyway scripts. A service never reads another service's tables; it calls that service's API.
+- `auth-service` signs JWTs (`sub`, `email`, `name`, `role`). The gateway and the other services only verify them.
+- Services call each other on `/api/internal/**` with the shared `API_KEY` in the `X-Api-Key` header. The gateway never routes those paths.
+- Redis holds slot holds, the free-slot cache and rate limits. It is never the source of truth: Postgres re-checks every booking.
+
+| Gateway path | Service |
+|---|---|
+| `/api/auth/**` | `auth-service` |
+| `/api/users/**`, `/api/patients/**` | `user-service` |
+| `/api/clinics/**`, `/api/doctors/**` | `clinic-doctor-service` |
+| `/api/appointments/**`, `/api/prescriptions/**` | `appointment-service` |
 
 ## Quick start
 
@@ -48,7 +74,8 @@ Clone the repositories side by side into one folder, which the Compose file expe
 ```bash
 mkdir medicare && cd medicare
 
-for repo in .github client-side spring-api express-api receptionist; do
+for repo in .github client-side api-gateway auth-service user-service \
+            clinic-doctor-service appointment-service notification-service; do
   git clone https://github.com/medica-health/$repo.git
 done
 ```
@@ -62,35 +89,31 @@ docker compose -f .github/docker-compose.yml --project-directory . up --build
 | Service | URL |
 |---|---|
 | Web app | http://localhost:3000 |
-| Spring API | http://localhost:8080/api/health |
-| Express API | http://localhost:5000/api/health |
-| Receptionist | http://localhost:7000/api/health |
+| API gateway | http://localhost:8080/api/health |
+| Individual services | http://localhost:8081 … 8085 (`/actuator/health`) |
 | PostgreSQL + PostGIS | `localhost:5432` |
-| MongoDB | `localhost:27017` |
 | Redis | `localhost:6379` |
 
-Stop it with `down`; add `-v` to also delete the database volumes.
+Put `RESEND_API_KEY` and the `TWILIO_*` variables in a `.env` file in that folder to send real email and SMS; without them, notifications are only logged. Stop the stack with `down`; add `-v` to also delete the database volume.
 
 ### Running one service on its own
 
 Start only the databases, then run the app you're working on:
 
 ```bash
-docker compose -f .github/docker-compose.yml --project-directory . up -d postgres mongo redis
+docker compose -f .github/docker-compose.yml --project-directory . up -d postgres redis
 ```
 
 | Repository | Needs | Commands |
 |---|---|---|
 | `client-side` | [Bun](https://bun.sh) 1.3+ | `bun install` → `bun dev` |
-| `express-api` | Bun 1.3+ | `cp .env.example .env` → `bun install` → `bun run dev` |
-| `spring-api` | JDK 21 | `./mvnw spring-boot:run` (Windows: `mvnw.cmd`) |
-| `receptionist` | Python 3.14, [uv](https://docs.astral.sh/uv/) | `cp .env.example .env` → `uv sync` → `uv run receptionist serve` |
+| any Spring service | JDK 21 | `./mvnw spring-boot:run` (Windows: `mvnw.cmd`) |
 
 Each repository's README covers its own configuration.
 
 ## API conventions
 
-Every service answers `GET /` with `{ "message": "Running" }` and `GET /api/health` with the status of its dependencies. Responses share one envelope:
+Every service answers `GET /` with `{ "message": "Running" }`, `GET /api/health` with the status of its dependencies, and `/actuator/health/{liveness,readiness}` for probes. Responses share one envelope:
 
 ```json
 {
@@ -114,7 +137,7 @@ Open or pick an issue in the repository you'll change and assign it to yourself,
 ### 2. Pull the latest `main`
 
 ```bash
-cd express-api              # the repository you're working in
+cd appointment-service      # the repository you're working in
 git checkout main
 git pull origin main
 ```
@@ -138,7 +161,8 @@ git checkout -b feature/12-user-login
 ### 4. Make your changes
 
 - Keep a branch to one topic. Smaller PRs get reviewed faster.
-- Keep the services in step: if you change a booking rule, a shared database column or a notification, check whether `express-api` and `receptionist` both need it.
+- Stay inside your service: only touch its own schema, and get other data through the owning service's API.
+- A new public endpoint also needs a route in `api-gateway`; service-to-service endpoints go under `/api/internal/**`.
 - Never commit `.env` files or other secrets.
 
 Run the checks for the repository you changed:
@@ -146,8 +170,7 @@ Run the checks for the repository you changed:
 | Repository | Commands |
 |---|---|
 | `client-side` | `bun run lint` and `bun run build` |
-| `express-api` | `bun run lint` and `bun run typecheck` |
-| `spring-api` | `./mvnw test` |
+| any Spring service | `./mvnw test` |
 
 ### 5. Commit
 
@@ -224,8 +247,7 @@ git branch -D feature/12-user-login     # -D because squash merges aren't seen a
 | Layer | Technology |
 |---|---|
 | Web app | Next.js 16, React 19, TypeScript, Tailwind CSS v4, Bun |
-| Auth API | Spring Boot 4.2, Java 21, Spring Data JPA, Maven |
-| Domain API | Express 5, TypeScript, Bun, PostGIS, Mongoose, Redis |
-| Voice receptionist | Python 3.14, FastAPI, LangGraph, Claude, Twilio ConversationRelay |
-| Data | PostgreSQL 16 + PostGIS, MongoDB 7, Redis 7 |
+| Gateway | Spring Cloud Gateway, Spring Security |
+| Services | Spring Boot 4.2, Java 21, Spring Data JPA, Flyway, Spring Security, Maven |
+| Data | PostgreSQL 16 + PostGIS, Redis 7 |
 | Notifications | Resend (email), Twilio (SMS) |
