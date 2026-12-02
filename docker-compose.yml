@@ -1,42 +1,43 @@
 name: cdac
 
-x-db-env: &db-env
-  MONGO_URI: mongodb://${MONGO_USER:-root}:${MONGO_PASSWORD:-example}@mongo:27017/cdac_db?authSource=admin
+# Full local stack: Postgres + Redis, the Spring Boot microservices behind api-gateway, and the
+# Next.js client. Run from the workspace root (the folder containing every repo):
+#   docker compose -f .github/docker-compose.yml --project-directory . up --build
+# Put RESEND_API_KEY / TWILIO_* (and optionally JWT_SECRET, MAIL_FROM) in a workspace-root .env.
 
-# Shared by both APIs: spring-api issues JWTs, express-api verifies them (same secret).
-# Put RESEND_API_KEY (and optionally JWT_SECRET, MAIL_FROM) in a workspace-root .env file.
-x-app-env: &app-env
+# JWT contract and service-to-service secret, shared by every service.
+x-security-env: &security-env
   JWT_SECRET: ${JWT_SECRET:-local-dev-only-secret-change-me-0123456789}
   JWT_ISSUER: cdac-auth
   JWT_AUDIENCE: cdac-api
-  # Email via Resend. Without RESEND_API_KEY, emails are only logged by the APIs.
-  RESEND_API_KEY: ${RESEND_API_KEY:-}
-  MAIL_FROM: ${MAIL_FROM:-MediCare <onboarding@resend.dev>}
-  MAIL_REPLY_TO: ${MAIL_REPLY_TO:-}
-  APP_BASE_URL: http://localhost:3000
-  # Shared secret for spring-api's /api/internal/**.
+  # Shared secret for /api/internal/** (sent as X-Api-Key).
   API_KEY: ${API_KEY:-local-dev-api-key}
+  APP_ENV: production
+
+# Postgres connection. Each service migrates only its own schema with Flyway.
+x-db-env: &db-env
+  DB_URL: jdbc:postgresql://postgres:5432/cdac_db
+  DB_USERNAME: ${POSTGRES_USER:-postgres}
+  DB_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+
+# Internal URLs, for the gateway's routes and for service-to-service calls.
+x-service-urls: &service-urls
+  AUTH_SERVICE_URL: http://auth-service:8081
+  USER_SERVICE_URL: http://user-service:8082
+  CLINIC_DOCTOR_SERVICE_URL: http://clinic-doctor-service:8083
+  APPOINTMENT_SERVICE_URL: http://appointment-service:8084
+  NOTIFICATION_SERVICE_URL: http://notification-service:8085
+
+# Ready once Flyway has migrated the service's schema and the app is up.
+x-spring-healthcheck: &spring-healthcheck
+  test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/$$PORT && printf \"GET /actuator/health/readiness HTTP/1.0\r\n\r\n\" >&3 && grep -q UP <&3'"]
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 40s
 
 services:
-  mongo:
-    image: mongo:7.0
-    restart: unless-stopped
-    environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-root}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-example}
-    ports:
-      - "27017:27017"
-    volumes:
-      - mongo_data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-
-  # PostgreSQL 16 + PostGIS (doctor "near me" search). Same data layout as postgres:16-alpine,
-  # so an existing postgres_data volume keeps working.
+  # PostgreSQL 16 + PostGIS (doctor "near me" search). One database, one schema per service.
   postgres:
     image: postgis/postgis:16-3.5-alpine
     restart: unless-stopped
@@ -55,7 +56,7 @@ services:
       retries: 5
       start_period: 10s
 
-  # Redis: slot holds, free-slot cache and rate limiting for express-api. Ephemeral by design
+  # Redis: gateway rate limits, slot holds and the free-slot cache. Ephemeral by design
   # (holds last minutes, the cache is rebuilt from Postgres), so no volume or persistence.
   redis:
     image: redis:7.4-alpine
@@ -69,115 +70,134 @@ services:
       timeout: 3s
       retries: 5
 
-  spring-api:
+  # The only public entry point: verifies JWTs and routes /api/** to the services.
+  api-gateway:
+    build: ./api-gateway
+    restart: unless-stopped
+    environment:
+      <<: [*security-env, *service-urls]
+      PORT: 8080
+      CORS_ORIGINS: http://localhost:3000
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8080:8080"
+    healthcheck: *spring-healthcheck
+    depends_on:
+      redis:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      clinic-doctor-service:
+        condition: service_healthy
+      appointment-service:
+        condition: service_healthy
+
+  # Issues JWTs; owns the `auth` schema. Built from the spring-api repo until it's renamed.
+  auth-service:
     build: ./spring-api
     restart: unless-stopped
     environment:
-      <<: [*db-env, *app-env]
-      PORT: 8080
-      APP_ENV: production
-      DB_URL: jdbc:postgresql://postgres:5432/cdac_db
-      DB_USERNAME: ${POSTGRES_USER:-postgres}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      CORS_ORIGINS: http://localhost:3000
+      <<: [*security-env, *db-env, *service-urls]
+      PORT: 8081
+      APP_BASE_URL: http://localhost:3000
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     ports:
-      - "8080:8080"
-    # Ready once Flyway has created the auth schema and the app is up.
-    healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/8080 && printf \"GET /actuator/health/readiness HTTP/1.0\r\n\r\n\" >&3 && grep -q UP <&3'"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 40s
+      - "8081:8081"
+    healthcheck: *spring-healthcheck
     depends_on:
-      mongo:
-        condition: service_healthy
       postgres:
         condition: service_healthy
 
-  express-api:
-    build: ./express-api
+  # Patient and doctor profiles; owns the `users` schema.
+  user-service:
+    build: ./user-service
     restart: unless-stopped
     environment:
-      <<: [*db-env, *app-env]
-      PORT: 5000
-      NODE_ENV: production
-      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/cdac_db
-      CORS_ORIGINS: http://localhost:3000
-      REDIS_URL: redis://redis:6379/0
-      # SMS to phone-registered patients. Without SID/token, SMS is only logged.
-      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
-      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
-      TWILIO_SMS_FROM: ${TWILIO_SMS_FROM:-}
-      TWILIO_MESSAGING_SERVICE_SID: ${TWILIO_MESSAGING_SERVICE_SID:-}
+      <<: [*security-env, *db-env, *service-urls]
+      PORT: 8082
     ports:
-      - "5000:5000"
+      - "8082:8082"
+    healthcheck: *spring-healthcheck
     depends_on:
-      mongo:
+      postgres:
+        condition: service_healthy
+
+  # Clinics, doctors, working hours and free slots; owns the `clinics` schema.
+  clinic-doctor-service:
+    build: ./clinic-doctor-service
+    restart: unless-stopped
+    environment:
+      <<: [*security-env, *db-env, *service-urls]
+      PORT: 8083
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8083:8083"
+    healthcheck: *spring-healthcheck
+    depends_on:
+      postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      postgres:
-        condition: service_healthy
-      # express-api's migrations reference auth.users, created by spring-api's Flyway
-      spring-api:
-        condition: service_healthy
 
-  # Twilio phone receptionist. It doesn't call either API: it reads and writes the shared
-  # Postgres and Redis directly (the schemas come from spring-api's and express-api's
-  # migrations). Locally it uses the main DB user; the receptionist_app role (NOLOGIN, express
-  # migration 005) only gets LOGIN on AWS.
-  # Startup fails fast unless TWILIO_AUTH_TOKEN and ANTHROPIC_API_KEY are set in the root .env,
-  # so it is behind the `voice` profile and not started by a plain `up`. To run it:
-  #   docker compose -f .github/docker-compose.yml --project-directory . --profile voice up --build
-  receptionist:
-    profiles: [voice]
-    build: ./receptionist
+  # Booking, cancel/reschedule, slot holds, prescriptions; owns the `appointments` schema.
+  appointment-service:
+    build: ./appointment-service
     restart: unless-stopped
     environment:
-      PORT: 7000
-      APP_ENV: production
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:7000}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/cdac_db
+      <<: [*security-env, *db-env, *service-urls]
+      PORT: 8084
       REDIS_URL: redis://redis:6379/0
-      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
-      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
-      TWILIO_SMS_FROM: ${TWILIO_SMS_FROM:-}
-      TWILIO_MESSAGING_SERVICE_SID: ${TWILIO_MESSAGING_SERVICE_SID:-}
+    ports:
+      - "8084:8084"
+    healthcheck: *spring-healthcheck
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+
+  # Email (Resend) and SMS (Twilio); owns the `notifications` schema. Internal only.
+  # Without RESEND_API_KEY / TWILIO_* set, messages are only logged.
+  notification-service:
+    build: ./notification-service
+    restart: unless-stopped
+    environment:
+      <<: [*security-env, *db-env]
+      PORT: 8085
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       MAIL_FROM: ${MAIL_FROM:-MediCare <onboarding@resend.dev>}
       MAIL_REPLY_TO: ${MAIL_REPLY_TO:-}
       APP_BASE_URL: http://localhost:3000
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-claude-opus-5-5}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_SMS_FROM: ${TWILIO_SMS_FROM:-}
+      TWILIO_MESSAGING_SERVICE_SID: ${TWILIO_MESSAGING_SERVICE_SID:-}
     ports:
-      - "7000:7000"
+      - "8085:8085"
+    healthcheck: *spring-healthcheck
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
 
   client:
     build:
       context: ./client-side
       args:
-        # Used by the browser, so these must be host-reachable URLs
-        NEXT_PUBLIC_SPRING_API_URL: http://localhost:8080
-        NEXT_PUBLIC_EXPRESS_API_URL: http://localhost:5000
+        # Used by the browser, so it must be a host-reachable URL
+        NEXT_PUBLIC_API_URL: http://localhost:8080
     restart: unless-stopped
     environment:
       # Used by Next.js server code (server components / route handlers) inside the Docker network
-      SPRING_API_URL: http://spring-api:8080
-      EXPRESS_API_URL: http://express-api:5000
+      API_URL: http://api-gateway:8080
     ports:
       - "3000:3000"
     depends_on:
-      - spring-api
-      - express-api
+      - api-gateway
 
 volumes:
-  mongo_data:
   postgres_data:
