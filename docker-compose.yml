@@ -94,9 +94,9 @@ services:
       appointment-service:
         condition: service_healthy
 
-  # Issues JWTs; owns the `auth` schema. Built from the spring-api repo until it's renamed.
+  # Issues JWTs; owns the `auth` schema.
   auth-service:
-    build: ./spring-api
+    build: ./auth-service
     restart: unless-stopped
     environment:
       <<: [*security-env, *db-env, *service-urls]
@@ -167,8 +167,11 @@ services:
     build: ./notification-service
     restart: unless-stopped
     environment:
-      <<: [*security-env, *db-env]
+      # service URLs: contact details from auth-service, due reminders from appointment-service
+      <<: [*security-env, *db-env, *service-urls]
       PORT: 8085
+      # Hourly 24-hour reminder job (FR-NOT-3). Keep it on exactly one replica.
+      JOBS_ENABLED: "true"
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       MAIL_FROM: ${MAIL_FROM:-MediCare <onboarding@resend.dev>}
       MAIL_REPLY_TO: ${MAIL_REPLY_TO:-}
