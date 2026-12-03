@@ -41,12 +41,12 @@ Each service is its own repository:
 | Repository | Port | What it does |
 |---|---|---|
 | [`client-side`](https://github.com/medica-health/client-side) | 3000 | Next.js web app for patients, doctors and admins. Calls only the gateway |
-| `api-gateway` | 8080 | The single entry point: verifies JWTs, routes `/api/**` to the services, CORS and rate limits (Redis) |
-| `auth-service` ([`spring-api`](https://github.com/medica-health/spring-api) today) | 8081 | Accounts and authentication. Owns the `auth` schema and is the only service that issues JWTs |
-| `user-service` | 8082 | Patient and doctor profiles, receptionist and admin user management. Owns `users` |
-| `clinic-doctor-service` | 8083 | Clinics, doctors, working hours, free slots and "near me" search (PostGIS). Owns `clinics` |
-| `appointment-service` | 8084 | Booking, cancelling and rescheduling, slot holds (Redis) and prescriptions. Owns `appointments` |
-| `notification-service` | 8085 | Email (Resend) and SMS (Twilio) and reminders. Internal only. Owns `notifications` |
+| [`api-gateway`](https://github.com/medica-health/api-gateway) | 8080 | The single entry point: verifies JWTs, routes `/api/**` to the services, CORS and rate limits (Redis) |
+| [`auth-service`](https://github.com/medica-health/auth-service) | 8081 | Accounts and authentication. Owns the `auth` schema and is the only service that issues JWTs |
+| [`user-service`](https://github.com/medica-health/user-service) | 8082 | Patient and doctor profiles, receptionist and admin user management. Owns `users` |
+| [`clinic-doctor-service`](https://github.com/medica-health/clinic-doctor-service) | 8083 | Clinics, doctors, working hours, free slots and "near me" search (PostGIS). Owns `clinics` |
+| [`appointment-service`](https://github.com/medica-health/appointment-service) | 8084 | Booking, cancelling and rescheduling, slot holds (Redis) and prescriptions. Owns `appointments` |
+| [`notification-service`](https://github.com/medica-health/notification-service) | 8085 | Email (Resend) and SMS (Twilio) and reminders. Internal only. Owns `notifications` |
 | [`.github`](https://github.com/medica-health/.github) | — | This profile, the PR template and the full-stack `docker-compose.yml` |
 
 > `express-api`, `receptionist` and MongoDB are no longer part of MediCare. Those repositories are kept only for reference and will be archived.

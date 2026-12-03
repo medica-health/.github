@@ -94,9 +94,9 @@ services:
       appointment-service:
         condition: service_healthy
 
-  # Issues JWTs; owns the `auth` schema. Built from the spring-api repo until it's renamed.
+  # Issues JWTs; owns the `auth` schema.
   auth-service:
-    build: ./spring-api
+    build: ./auth-service
     restart: unless-stopped
     environment:
       <<: [*security-env, *db-env, *service-urls]
